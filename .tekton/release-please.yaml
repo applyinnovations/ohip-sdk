@@ -7,13 +7,22 @@
 # checkout of the pushed main commit (mounted read-only), with the CLI pinned
 # by its package-lock.json, never the SDK. Zero PVCs: the single pod unpins
 # across workers and executes nothing from noexec local-nvme.
+#
+# Rerun on an exact commit (deployments clusters/xlab/manifests/tekton/README.md
+# "Re-run a check on the default branch"): push branch
+# ci/release-pr/<ISSUE>/<sha>, where <sha> is the full SHA the branch points
+# at. The guard task fails the run unless <sha> is main's head, and the
+# release-please task waits for it, so a ci/ branch never hands the token to
+# code that is not on main.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
   generateName: release-pr-
   annotations:
-    pipelinesascode.tekton.dev/on-event: '[push]'
-    pipelinesascode.tekton.dev/on-target-branch: '[main]'
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "push" && (target_branch == "main" ||
+      (target_branch.matches("^ci/release-pr/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after)))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: 'false'
     pipelinesascode.tekton.dev/max-keep-runs: '5'
@@ -40,8 +49,22 @@ spec:
     workspaces:
       - name: git-auth
     tasks:
+      # A ci/ branch can point at any commit: run only on main's head.
+      - name: guard
+        timeout: 5m
+        taskRef:
+          resolver: cluster
+          params:
+            - {name: kind, value: task}
+            - {name: name, value: require-default-branch-head-v1}
+            - {name: namespace, value: tekton-pipelines}
+        params:
+          - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk'}
+          - {name: REVISION, value: '$(params.revision)'}
+          - {name: BRANCH, value: main}
       - name: release-please
         timeout: 15m
+        runAfter: [guard]
         params:
           - {name: revision, value: '$(params.revision)'}
         workspaces:
