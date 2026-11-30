@@ -28,8 +28,6 @@ spec:
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
-      nodeSelector:
-        storage.xlab.now/fast-local: 'true'
   taskRunSpecs:
     - pipelineTaskName: candidate
       podTemplate:
@@ -43,11 +41,8 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
+      - name: work
       - name: git-auth
-      - name: nix-cache-export
-      - name: artifacts
-      - name: ci-scripts
     tasks:
       - name: clone
         timeout: 10m
@@ -62,7 +57,7 @@ spec:
           - {name: revision, value: '$(params.revision)'}
           - {name: expectedCommitSha, value: '$(params.revision)'}
         workspaces:
-          - {name: output, workspace: source}
+          - {name: output, workspace: work, subPath: source}
           - {name: basic-auth, workspace: git-auth}
       # The publish task's scripts, out of the candidate's reach.
       - name: clone-ci-scripts
@@ -81,7 +76,7 @@ spec:
           - {name: outputOwnerUid, value: '1000'}
           - {name: outputOwnerGid, value: '1000'}
         workspaces:
-          - {name: output, workspace: ci-scripts}
+          - {name: output, workspace: work, subPath: ci-scripts}
           - {name: basic-auth, workspace: git-auth}
       - name: candidate
         timeout: 40m
@@ -98,9 +93,9 @@ spec:
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/upstream-candidate.sh "$CI_ARTIFACTS_PATH"
         workspaces:
-          - {name: source, workspace: source}
-          - {name: nix-cache-export, workspace: nix-cache-export}
-          - {name: artifacts, workspace: artifacts}
+          - {name: source, workspace: work, subPath: source}
+          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
+          - {name: artifacts, workspace: work, subPath: artifacts}
       - name: publish
         timeout: 10m
         runAfter: [candidate, clone-ci-scripts]
@@ -108,9 +103,9 @@ spec:
           - {name: run, value: '$(context.pipelineRun.name)'}
           - {name: revision, value: '$(params.revision)'}
         workspaces:
-          - {name: artifacts, workspace: artifacts}
+          - {name: artifacts, workspace: work, subPath: artifacts}
           - {name: git-auth, workspace: git-auth}
-          - {name: ci-scripts, workspace: ci-scripts}
+          - {name: ci-scripts, workspace: work, subPath: ci-scripts}
         taskSpec:
           params:
             - name: run
@@ -179,44 +174,26 @@ spec:
             - {name: name, value: nix-cache-publish-v1}
             - {name: namespace, value: tekton-pipelines}
         workspaces:
-          - {name: nix-cache-export, workspace: nix-cache-export}
+          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
   workspaces:
-    - name: source
+    # The run's one claim: the only volume claim this PipelineRun binds, so
+    # every pod follows the node it binds on (no node selector). Each Task
+    # mounts only its subPaths of it:
+    # - source: the clone the candidate builds in.
+    # - nix-cache-export: the Nix task's cache export (store paths the Nix
+    #   cache lacks) for publish-cache. Each Nix task keeps its own store.
+    # - artifacts: data only, candidate to publish.
+    # - ci-scripts: scripts/ci at the checked main commit, written only by
+    #   clone-ci-scripts and mounted read-only by the publish task. The
+    #   candidate never mounts it.
+    - name: work
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
-              storage: 4Gi
+              storage: 16Gi
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
-    # The Nix task's cache export (store paths the Nix cache lacks, written
-    # only on push and scheduled runs) for publish-cache. Each Nix task keeps
-    # its own store.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 10Gi
-    - name: artifacts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 1Gi
-    # scripts/ci at the checked main commit, for the publish task.
-    - name: ci-scripts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 1Gi

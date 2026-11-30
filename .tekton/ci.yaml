@@ -24,8 +24,6 @@ spec:
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
-      nodeSelector:
-        storage.xlab.now/fast-local: 'true'
   taskRunSpecs:
     - pipelineTaskName: validate
       podTemplate:
@@ -49,9 +47,8 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
+      - name: work
       - name: git-auth
-      - name: nix-cache-export
     tasks:
       - name: clone
         timeout: 10m
@@ -66,7 +63,7 @@ spec:
           - {name: revision, value: '$(params.revision)'}
           - {name: expectedCommitSha, value: '$(params.revision)'}
         workspaces:
-          - {name: output, workspace: source}
+          - {name: output, workspace: work, subPath: source}
           - {name: basic-auth, workspace: git-auth}
       - name: validate
         timeout: 45m
@@ -83,8 +80,8 @@ spec:
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/validate.sh
         workspaces:
-          - {name: source, workspace: source}
-          - {name: nix-cache-export, workspace: nix-cache-export}
+          - {name: source, workspace: work, subPath: source}
+          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
     # Push runs publish the Nix task's cache export to the shared Nix cache.
     finally:
       - name: publish-cache
@@ -104,27 +101,21 @@ spec:
             - {name: name, value: nix-cache-publish-v1}
             - {name: namespace, value: tekton-pipelines}
         workspaces:
-          - {name: nix-cache-export, workspace: nix-cache-export}
+          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
   workspaces:
-    - name: source
+    # The run's one claim: the only volume claim this PipelineRun binds, so
+    # every pod follows the node it binds on (no node selector). Each Task
+    # mounts only its subPaths: source (the clone) and nix-cache-export (the
+    # Nix task's cache export for publish-cache, written only on push and
+    # scheduled runs; each Nix task keeps its own store).
+    - name: work
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
-              storage: 4Gi
+              storage: 14Gi
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
-    # The Nix task's cache export (store paths the Nix cache lacks, written
-    # only on push and scheduled runs) for publish-cache. Each Nix task keeps
-    # its own store.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 10Gi
