@@ -2,9 +2,10 @@
 # creates the GitHub release and v* tag for a merged release PR, then opens or
 # updates the next release PR. The tag push starts .tekton/release.yaml.
 # Only the release-please step holds the Pipelines-as-Code App token; it runs
-# scripts/ci/release-please/release-please.sh from a sparse checkout of the
-# pushed main commit, with the CLI pinned by its package-lock.json, never the
-# SDK.
+# scripts/ci/release-please/release-please.sh from its own sparse checkout of
+# the pushed main commit (ci-scripts, written only by clone-ci-scripts and
+# mounted read-only), with the CLI pinned by its package-lock.json, never the
+# SDK. The run binds one claim (work); ci-scripts is a subPath of it.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -29,8 +30,6 @@ spec:
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
-      nodeSelector:
-        storage.xlab.now/fast-local: 'true'
   timeouts:
     pipeline: 20m
   pipelineSpec:
@@ -38,10 +37,10 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
+      - name: work
       - name: git-auth
     tasks:
-      - name: clone
+      - name: clone-ci-scripts
         timeout: 5m
         taskRef:
           resolver: cluster
@@ -58,17 +57,18 @@ spec:
           - {name: outputOwnerUid, value: '1000'}
           - {name: outputOwnerGid, value: '1000'}
         workspaces:
-          - {name: output, workspace: source}
+          - {name: output, workspace: work, subPath: ci-scripts}
           - {name: basic-auth, workspace: git-auth}
       - name: release-please
         timeout: 10m
-        runAfter: [clone]
+        runAfter: [clone-ci-scripts]
         workspaces:
-          - {name: source, workspace: source}
+          - {name: ci-scripts, workspace: work, subPath: ci-scripts}
           - {name: git-auth, workspace: git-auth}
         taskSpec:
           workspaces:
-            - name: source
+            - name: ci-scripts
+              readOnly: true
             - name: git-auth
               readOnly: true
           steps:
@@ -88,17 +88,21 @@ spec:
                 limits: {cpu: '1', memory: 1Gi}
               env:
                 - {name: HOME, value: /tmp}
+                - {name: TMPDIR, value: /tmp}
                 - {name: TOKEN_FILE, value: $(workspaces.git-auth.path)/git-provider-token}
               script: |
                 #!/bin/sh
                 set -eu
-                "$(workspaces.source.path)/scripts/ci/release-please/release-please.sh"
+                "$(workspaces.ci-scripts.path)/scripts/ci/release-please/release-please.sh"
   workspaces:
-    - name: source
+    # The run's one claim: the only volume claim this PipelineRun binds (no
+    # node selector). Its one subPath, ci-scripts, is written only by
+    # clone-ci-scripts and mounted read-only by the token step.
+    - name: work
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 1Gi
