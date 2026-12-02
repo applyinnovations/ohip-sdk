@@ -32,6 +32,15 @@ spec:
     - pipelineTaskName: candidate
       podTemplate:
         hostUsers: false
+      # Peak 14 days to 2 Dec 2026: RSS 0.41 GiB, working set 0.61 GiB.
+      stepSpecs:
+        - name: run
+          computeResources:
+            requests:
+              cpu: '1'
+              memory: 1Gi
+            limits:
+              memory: 24Gi
     - pipelineTaskName: publish-cache
       serviceAccountName: nix-cache-publisher
   timeouts:
