@@ -44,21 +44,6 @@ spec:
       - name: work
       - name: git-auth
     tasks:
-      - name: clone
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - {name: kind, value: task}
-            - {name: name, value: git-clone-v1}
-            - {name: namespace, value: tekton-pipelines}
-        params:
-          - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
-          - {name: revision, value: '$(params.revision)'}
-          - {name: expectedCommitSha, value: '$(params.revision)'}
-        workspaces:
-          - {name: output, workspace: work, subPath: source}
-          - {name: basic-auth, workspace: git-auth}
       # The publish task's scripts, out of the candidate's reach.
       - name: clone-ci-scripts
         timeout: 5m
@@ -78,9 +63,10 @@ spec:
         workspaces:
           - {name: output, workspace: work, subPath: ci-scripts}
           - {name: basic-auth, workspace: git-auth}
+      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
+      # PVC; basic-auth is mounted only in the central clone step).
       - name: candidate
-        timeout: 40m
-        runAfter: [clone]
+        timeout: 45m
         taskRef:
           resolver: cluster
           params:
@@ -88,12 +74,14 @@ spec:
             - {name: name, value: nix-v1}
             - {name: namespace, value: tekton-buildkit}
         params:
+          - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+          - {name: REVISION, value: '$(params.revision)'}
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/upstream-candidate.sh "$CI_ARTIFACTS_PATH"
         workspaces:
-          - {name: source, workspace: work, subPath: source}
+          - {name: basic-auth, workspace: git-auth}
           - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
           - {name: artifacts, workspace: work, subPath: artifacts}
       - name: publish
@@ -140,7 +128,7 @@ spec:
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                "$CI_SCRIPTS/push-upstream-candidate.sh" "$ARTIFACTS" "$REVISION"
+                bash "$CI_SCRIPTS/push-upstream-candidate.sh" "$ARTIFACTS" "$REVISION"
             - name: open-pr-or-issue
               image: docker.io/library/node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
               securityContext:
@@ -176,15 +164,14 @@ spec:
         workspaces:
           - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
   workspaces:
-    # The run's one claim: the only volume claim this PipelineRun binds, so
-    # every pod follows the node it binds on (no node selector). Each Task
-    # mounts only its subPaths of it:
-    # - source: the clone the candidate builds in.
+    # The run's one claim for pure-data handoffs; the candidate checkout stays
+    # on its own pod-local emptyDir. Each Task mounts only its subPaths of it:
     # - nix-cache-export: the Nix task's cache export (store paths the Nix
     #   cache lacks) for publish-cache. Each Nix task keeps its own store.
     # - artifacts: data only, candidate to publish.
     # - ci-scripts: scripts/ci at the checked main commit, written only by
-    #   clone-ci-scripts and mounted read-only by the publish task. The
+    #   clone-ci-scripts and mounted read-only by the publish task (invoked via
+    #   bash/node, never executed directly from noexec local-nvme). The
     #   candidate never mounts it.
     - name: work
       volumeClaimTemplate:
@@ -193,7 +180,7 @@ spec:
           storageClassName: local-nvme
           resources:
             requests:
-              storage: 16Gi
+              storage: 14Gi
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
