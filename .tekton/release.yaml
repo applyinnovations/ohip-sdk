@@ -56,27 +56,6 @@ spec:
       - name: work
       - name: git-auth
     tasks:
-      # Full commit history (no blobs) so the build can prove the tag is on main.
-      - name: clone
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - {name: kind, value: task}
-            - {name: name, value: git-clone-v1}
-            - {name: namespace, value: tekton-pipelines}
-        params:
-          - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
-          - {name: revision, value: '$(params.revision)'}
-          - {name: expectedCommitSha, value: '$(params.revision)'}
-          - {name: depth, value: '0'}
-          - name: additionalRefspecs
-            value: |
-              +refs/heads/main:refs/remotes/origin/main
-              +refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)
-        workspaces:
-          - {name: output, workspace: work, subPath: source}
-          - {name: basic-auth, workspace: git-auth}
       # Trusted scripts: main's scripts/ci, out of the build's reach.
       - name: clone-ci-scripts
         timeout: 5m
@@ -96,15 +75,16 @@ spec:
           - {name: output, workspace: work, subPath: ci-scripts}
           - {name: basic-auth, workspace: git-auth}
       # A tag alone is not trusted: only a vX.Y.Z tag on a commit already on
-      # main publishes.
+      # main publishes. Clones full history (no blobs) into a pod-local
+      # emptyDir (basic-auth isolated to the central clone step).
       - name: verify-tag
-        timeout: 5m
-        runAfter: [clone, clone-ci-scripts]
+        timeout: 10m
+        runAfter: [clone-ci-scripts]
         params:
           - {name: tag, value: '$(params.release_tag)'}
           - {name: revision, value: '$(params.revision)'}
         workspaces:
-          - {name: source, workspace: work, subPath: source}
+          - {name: basic-auth, workspace: git-auth}
           - {name: ci-scripts, workspace: work, subPath: ci-scripts}
         taskSpec:
           params:
@@ -113,14 +93,39 @@ spec:
             - name: revision
               type: string
           workspaces:
-            - name: source
+            - name: basic-auth
               readOnly: true
             - name: ci-scripts
               readOnly: true
+          volumes:
+            - name: checkout
+              emptyDir:
+                sizeLimit: 1Gi
           steps:
+            - name: clone
+              ref:
+                name: git-clone
+              timeout: 5m
+              computeResources:
+                requests: {cpu: 500m, memory: 512Mi}
+                limits: {memory: 2Gi}
+              workspaces:
+                - name: basic-auth
+              params:
+                - {name: outputVolume, value: checkout}
+                - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+                - {name: revision, value: '$(params.revision)'}
+                - {name: expectedCommitSha, value: '$(params.revision)'}
+                - {name: depth, value: '0'}
+                - name: additionalRefspecs
+                  value: |
+                    +refs/heads/main:refs/remotes/origin/main
+                    +refs/tags/$(params.tag):refs/tags/$(params.tag)
+                - {name: basicAuthBound, value: '$(workspaces.basic-auth.bound)'}
+                - {name: basicAuthPath, value: '$(workspaces.basic-auth.path)'}
             - name: verify
               image: docker.io/nixos/nix:2.34.0@sha256:b9c9611c8530fa8049a1215b20638536e1e71dcaf85212e47845112caf3adeea
-              workingDir: $(workspaces.source.path)
+              workingDir: /workspace/checkout
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities:
@@ -130,6 +135,10 @@ spec:
               computeResources:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: 500m, memory: 512Mi}
+              volumeMounts:
+                - name: checkout
+                  mountPath: /workspace/checkout
+                  readOnly: true
               env:
                 - {name: TAG, value: $(params.tag)}
                 - {name: REVISION, value: $(params.revision)}
@@ -141,9 +150,11 @@ spec:
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                "$CI_SCRIPTS/check-release-tag.sh" "$TAG" "$REVISION"
+                bash "$CI_SCRIPTS/check-release-tag.sh" "$TAG" "$REVISION"
+      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
+      # PVC; basic-auth is mounted only in the central clone step).
       - name: build
-        timeout: 40m
+        timeout: 45m
         runAfter: [verify-tag]
         taskRef:
           resolver: cluster
@@ -152,12 +163,17 @@ spec:
             - {name: name, value: nix-v1}
             - {name: namespace, value: tekton-buildkit}
         params:
+          - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+          - {name: REVISION, value: '$(params.revision)'}
+          - {name: DEPTH, value: '0'}
+          - name: ADDITIONAL_REFSPECS
+            value: '+refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)'
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/release-build.sh '$(params.release_tag)' "$CI_ARTIFACTS_PATH"
         workspaces:
-          - {name: source, workspace: work, subPath: source}
+          - {name: basic-auth, workspace: git-auth}
           - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
           - {name: artifacts, workspace: work, subPath: artifacts}
       - name: push-go-modules
@@ -201,7 +217,7 @@ spec:
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                "$CI_SCRIPTS/push-go-modules.sh" "$TAG" "$ARTIFACTS"
+                bash "$CI_SCRIPTS/push-go-modules.sh" "$TAG" "$ARTIFACTS"
       - name: attach-npm-package
         timeout: 5m
         runAfter: [push-go-modules]
@@ -258,16 +274,15 @@ spec:
         workspaces:
           - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
   workspaces:
-    # The run's one claim: the only volume claim this PipelineRun binds, so
-    # every pod follows the node it binds on (no node selector). Each Task
-    # mounts only its subPaths of it:
-    # - source: the tag's clone; only verify-tag (read-only) and build mount it.
+    # The run's one claim for pure-data handoffs; checkouts stay on each pod's
+    # own emptyDir. Each Task mounts only its subPaths of it:
     # - nix-cache-export: the Nix task's cache export (store paths the Nix
     #   cache lacks) for publish-cache. Each Nix task keeps its own store.
     # - artifacts: data only (tarball, Git bundle, tag list), build to publish.
     # - ci-scripts: main's scripts/ci, written only by clone-ci-scripts and
-    #   mounted read-only by verify-tag and the credential-holding tasks. The
-    #   build never mounts it.
+    #   mounted read-only by verify-tag and the credential-holding tasks
+    #   (invoked via bash/node, never executed directly from noexec local-nvme).
+    #   The build never mounts it.
     - name: work
       volumeClaimTemplate:
         spec:
@@ -275,7 +290,7 @@ spec:
           storageClassName: local-nvme
           resources:
             requests:
-              storage: 16Gi
+              storage: 14Gi
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
