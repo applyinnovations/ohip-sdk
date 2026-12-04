@@ -2,15 +2,19 @@
 # release asset. npm is published by the GitHub Actions workflow
 # .github/workflows/npm-publish.yml through npm trusted publishing, which only
 # supports GitHub-hosted runners; see docs/releasing.md.
-# The build runs sandboxed with no publishing credentials and hands the publish
-# tasks only data: the npm tarball and a Git bundle of the generated Go modules.
-# Nix cache exports go through Garage ci-handoff (no nix-cache-export PVC), and
-# each verification/publish pod sparse-checkouts main's scripts/ci into its own
-# pod-local emptyDir via the central git-clone StepAction (never the build's
-# workspace). Before any of the tag's code runs, verify-tag checks it with
-# main's check-release-tag.sh (zero PVCs). Every step is idempotent: re-run the
-# failed check on the tag's commit to retry. Existing Go refs are accepted only
-# when they match this build; an attached release asset is left alone.
+# Zero PVCs: the build runs sandboxed with no publishing credentials and stages
+# only pure data (the npm tarball, go-tags, and go-modules.bundle) as an OCI
+# artifact to registry.xlab.now/staging/ohip-sdk/release via registry-staging.
+# Nix cache exports go through Garage ci-handoff, and each verification/publish
+# pod sparse-checkouts main's scripts/ci into its own pod-local emptyDir via
+# the central git-clone StepAction. In publish, staging-registry is isolated to
+# fetch-artifacts, unpack-artifacts verifies digests and extracts allowlisted
+# files with zero credentials, and basic-auth is isolated to clone-ci-scripts,
+# push-go-modules, and attach-npm-package. Before any of the tag's code runs,
+# verify-tag checks it with main's check-release-tag.sh. Every step is
+# idempotent: re-run the failed check on the tag's commit to retry. Existing Go
+# refs are accepted only when they match this build; an attached release asset
+# is left alone.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -55,7 +59,7 @@ spec:
       - name: release_tag
         type: string
     workspaces:
-      - name: artifacts
+      - name: staging-registry
       - name: cache-handoff
       - name: git-auth
     tasks:
@@ -155,9 +159,10 @@ spec:
                 #!/usr/bin/env bash
                 set -euo pipefail
                 bash "$CI_SCRIPTS/check-release-tag.sh" "$TAG" "$REVISION"
-      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
-      # PVC; basic-auth is mounted only in the central clone step and
-      # cache-handoff is mounted only in the post-build upload-cache step).
+      # Sandboxed Nix in clone mode (zero PVCs: checkout on pod-local emptyDir,
+      # release outputs staged by digest via registry-staging, Nix cache exports
+      # uploaded via Garage ci-handoff; credentials are mounted only in their
+      # respective central clone, stage-image, and upload-cache steps).
       - name: build
         timeout: 45m
         runAfter: [verify-tag]
@@ -173,6 +178,7 @@ spec:
           - {name: DEPTH, value: '0'}
           - name: ADDITIONAL_REFSPECS
             value: '+refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)'
+          - {name: STAGE_NAME, value: release}
           - {name: CACHE_HANDOFF, value: 'true'}
           - name: SCRIPT
             value: |
@@ -180,22 +186,28 @@ spec:
               nix develop --command scripts/ci/release-build.sh '$(params.release_tag)' "$CI_ARTIFACTS_PATH"
         workspaces:
           - {name: basic-auth, workspace: git-auth}
+          - {name: staging-registry, workspace: staging-registry}
           - {name: cache-handoff, workspace: cache-handoff}
-          - {name: artifacts, workspace: artifacts}
-      - name: push-go-modules
-        timeout: 10m
+      # Pulls the staged release bundle by digest, verifies digests and extracts
+      # allowlisted files with zero credentials, then pushes Go modules and
+      # attaches the npm tarball to the GitHub release using main's scripts/ci.
+      - name: publish
+        timeout: 15m
         runAfter: [build]
         params:
           - {name: tag, value: '$(params.release_tag)'}
+          - {name: staged_image, value: '$(tasks.build.results.STAGED_IMAGE)'}
         workspaces:
-          - {name: artifacts, workspace: artifacts}
+          - {name: staging-registry, workspace: staging-registry}
           - {name: basic-auth, workspace: git-auth}
         taskSpec:
           params:
             - name: tag
               type: string
+            - name: staged_image
+              type: string
           workspaces:
-            - name: artifacts
+            - name: staging-registry
               readOnly: true
             - name: basic-auth
               readOnly: true
@@ -203,6 +215,15 @@ spec:
             - name: ci-scripts
               emptyDir:
                 sizeLimit: 64Mi
+            - name: oci-in
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: artifacts
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 512Mi
           steps:
             - name: clone-ci-scripts
               ref:
@@ -220,7 +241,72 @@ spec:
                 - {name: sparseCheckoutPatterns, value: /scripts/ci/}
                 - {name: basicAuthBound, value: '$(workspaces.basic-auth.bound)'}
                 - {name: basicAuthPath, value: '$(workspaces.basic-auth.path)'}
-            - name: push
+            - name: fetch-artifacts
+              image: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsUser: 0
+                runAsGroup: 0
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: '1', memory: 1Gi}
+              workspaces:
+                - name: staging-registry
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: tmp
+                  mountPath: /tmp
+              env:
+                - {name: CI_SCRATCH, value: /tmp}
+                - {name: FETCH_WIPE_SCRATCH, value: 'true'}
+                - {name: FETCH_GROUP, value: '1000'}
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
+                - {name: STAGED_IMAGE, value: $(params.staged_image)}
+                - {name: STAGE_AUTH, value: $(workspaces.staging-registry.path)}
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                "$CI_SCRIPTS/fetch-staged-oci.sh" release "$STAGED_IMAGE" "$STAGE_AUTH" /oci-in/image
+            - name: unpack-artifacts
+              image: docker.io/library/python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: '1', memory: 512Mi}
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+              env:
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
+              script: |
+                #!/bin/sh
+                set -eu
+                trap 'rm -rf /oci-in/image 2>/dev/null || true' EXIT
+                python3 -I "$CI_SCRIPTS/unpack-staged-artifacts.py" release /oci-in/image /workspace/artifacts
+            - name: push-go-modules
               image: docker.io/nixos/nix:2.34.0@sha256:b9c9611c8530fa8049a1215b20638536e1e71dcaf85212e47845112caf3adeea
               securityContext:
                 allowPrivilegeEscalation: false
@@ -232,15 +318,17 @@ spec:
                 requests: {cpu: 500m, memory: 512Mi}
                 limits: {cpu: '2', memory: 2Gi}
               workspaces:
-                - name: artifacts
                 - name: basic-auth
               volumeMounts:
                 - name: ci-scripts
                   mountPath: /workspace/ci-scripts
                   readOnly: true
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+                  readOnly: true
               env:
                 - {name: TAG, value: $(params.tag)}
-                - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
+                - {name: ARTIFACTS, value: /workspace/artifacts}
                 - {name: GIT_CREDENTIALS, value: $(workspaces.basic-auth.path)/.git-credentials}
                 - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
                 - {name: HOME, value: /tmp}
@@ -248,45 +336,7 @@ spec:
                 #!/usr/bin/env bash
                 set -euo pipefail
                 bash "$CI_SCRIPTS/push-go-modules.sh" "$TAG" "$ARTIFACTS"
-      - name: attach-npm-package
-        timeout: 5m
-        runAfter: [push-go-modules]
-        params:
-          - {name: tag, value: '$(params.release_tag)'}
-        workspaces:
-          - {name: artifacts, workspace: artifacts}
-          - {name: basic-auth, workspace: git-auth}
-        taskSpec:
-          params:
-            - name: tag
-              type: string
-          workspaces:
-            - name: artifacts
-              readOnly: true
-            - name: basic-auth
-              readOnly: true
-          volumes:
-            - name: ci-scripts
-              emptyDir:
-                sizeLimit: 64Mi
-          steps:
-            - name: clone-ci-scripts
-              ref:
-                name: git-clone
-              timeout: 5m
-              computeResources:
-                requests: {cpu: 500m, memory: 512Mi}
-                limits: {memory: 2Gi}
-              workspaces:
-                - name: basic-auth
-              params:
-                - {name: outputVolume, value: ci-scripts}
-                - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
-                - {name: revision, value: refs/heads/main}
-                - {name: sparseCheckoutPatterns, value: /scripts/ci/}
-                - {name: basicAuthBound, value: '$(workspaces.basic-auth.bound)'}
-                - {name: basicAuthPath, value: '$(workspaces.basic-auth.path)'}
-            - name: attach
+            - name: attach-npm-package
               image: docker.io/library/node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
               securityContext:
                 runAsNonRoot: true
@@ -301,15 +351,17 @@ spec:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: 500m, memory: 512Mi}
               workspaces:
-                - name: artifacts
                 - name: basic-auth
               volumeMounts:
                 - name: ci-scripts
                   mountPath: /workspace/ci-scripts
                   readOnly: true
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+                  readOnly: true
               env:
                 - {name: TAG, value: $(params.tag)}
-                - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
+                - {name: ARTIFACTS, value: /workspace/artifacts}
                 - {name: TOKEN_FILE, value: $(workspaces.basic-auth.path)/git-provider-token}
                 - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
               script: |
@@ -317,7 +369,7 @@ spec:
                 set -eu
                 node "$CI_SCRIPTS/attach-release-asset.mjs" "$TAG" "$ARTIFACTS"
     # Publish the Nix task's cache export to the shared Nix cache via Garage
-    # ci-handoff (unpinned from the artifacts PVC node).
+    # ci-handoff (zero PVCs).
     finally:
       - name: publish-cache
         taskRef:
@@ -329,18 +381,9 @@ spec:
         workspaces:
           - {name: cache-handoff, workspace: cache-handoff}
   workspaces:
-    # Pure-data release artifacts only (npm tarball, Go module Git bundle, tag
-    # list) handed from sandboxed nix-v1 build to the credential-holding publish
-    # tasks. Checkouts and main's scripts/ci stay on pod-local emptyDirs, and
-    # Nix cache exports go through Garage ci-handoff.
-    - name: artifacts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 4Gi
+    - name: staging-registry
+      secret:
+        secretName: registry-staging
     - name: cache-handoff
       secret:
         secretName: ci-handoff

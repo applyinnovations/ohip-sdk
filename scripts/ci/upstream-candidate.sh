@@ -7,20 +7,30 @@
 #   release, ref, commit   the candidate Oracle release
 #   update.bundle   (passed) automation/oracle-<release>: one commit on HEAD
 # Validation failures are recorded, not returned, so the publish task can
-# report them.
+# report them. When CI_STAGE_NAME is set (nix-v1 staging mode), packs the
+# outputs into a pure-data archive at <out-dir>/.nix-result for network handoff
+# via registry-staging.
 set -euo pipefail
 out=$1
 cd "$(dirname "$0")/../.."
 
+stage_if_requested() {
+  if [ -n "${CI_STAGE_NAME:-}" ]; then
+    scripts/ci/pack-staged-artifacts.sh upstream-watch "$out"
+  fi
+}
+
 ref=$(node scripts/ci/oracle-latest-release.mjs)
 [[ "$ref" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "unexpected Oracle tag '$ref'" >&2; exit 2; }
 release=${ref#v}
+mkdir -p "$out"
 printf '%s\n' "$ref" > "$out/ref"
 printf '%s\n' "$release" > "$out/release"
 
 if [ "$(jq -r .ref upstream.json)" = "$ref" ]; then
   echo "upstream.json already pins Oracle $ref."
   echo current > "$out/status"
+  stage_if_requested
   exit 0
 fi
 
@@ -47,3 +57,4 @@ else
   echo failed > "$out/status"
   echo "Oracle $ref ($commit) failed validation." >&2
 fi
+stage_if_requested
