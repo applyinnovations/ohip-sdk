@@ -1,11 +1,14 @@
 # Check "tekton-xlab / sdk-test-": regenerate, test and pack both SDKs on
-# pull requests to main and on main itself. Sandboxed Nix, no credentials.
+# pull requests to main. Pushes to main run ci-main.yaml, which also publishes
+# to the shared Nix cache. Sandboxed Nix in clone mode with zero PVCs so every
+# PR run unpins across workers (APP-1241, APP-1949, APP-2945), no credentials
+# after the central clone step.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
   generateName: sdk-test-
   annotations:
-    pipelinesascode.tekton.dev/on-event: '[pull_request, push]'
+    pipelinesascode.tekton.dev/on-event: '[pull_request]'
     pipelinesascode.tekton.dev/on-target-branch: '[main]'
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: 'true'
@@ -38,8 +41,6 @@ spec:
             limits:
               cpu: '12'
               memory: 24Gi
-    - pipelineTaskName: publish-cache
-      serviceAccountName: nix-cache-publisher
   timeouts:
     pipeline: 65m
   pipelineSpec:
@@ -47,11 +48,10 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: nix-cache-export
       - name: git-auth
     tasks:
-      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
-      # PVC; basic-auth is mounted only in the central clone step).
+      # Sandboxed Nix in clone mode (pod-local executable emptyDir, zero PVCs;
+      # basic-auth is mounted only in the central clone step).
       - name: validate
         # Includes the clone step (5m) and any wait for a worker with room.
         timeout: 50m
@@ -70,39 +70,7 @@ spec:
               nix develop --command scripts/ci/validate.sh
         workspaces:
           - {name: basic-auth, workspace: git-auth}
-          - {name: nix-cache-export, workspace: nix-cache-export}
-    # Push runs publish the Nix task's cache export to the shared Nix cache.
-    finally:
-      - name: publish-cache
-        # Only push and nightly (incoming) runs publish: a pull request or
-        # comment run builds unmerged code, so it must not write the shared
-        # cache (xlab-deployments policy tekton-nix-cache-publish-trusted-events).
-        when:
-          - input: "{{ event_type }}"
-            operator: in
-            values:
-              - push
-              - incoming
-        taskRef:
-          resolver: cluster
-          params:
-            - {name: kind, value: task}
-            - {name: name, value: nix-cache-publish-v1}
-            - {name: namespace, value: tekton-pipelines}
-        workspaces:
-          - {name: nix-cache-export, workspace: nix-cache-export}
   workspaces:
-    # Pure-data handoff: the Nix task's cache export for publish-cache,
-    # written only on push and scheduled runs. The checkout stays on the
-    # validate pod's own emptyDir and each Nix task keeps its own store.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 10Gi
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
