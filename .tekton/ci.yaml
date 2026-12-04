@@ -1,12 +1,19 @@
 # Check "tekton-xlab / sdk-test-": regenerate, test and pack both SDKs on
 # pull requests to main and on main itself. Sandboxed Nix, no credentials.
+# Rerun the push check on any commit with branch ci/sdk-test/<ISSUE>/<sha>
+# (deployments clusters/xlab/manifests/tekton/README.md "Re-run a check on
+# the default branch"); with no credentials it needs no guard, and
+# publish-cache runs only for main.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
   generateName: sdk-test-
   annotations:
-    pipelinesascode.tekton.dev/on-event: '[pull_request, push]'
-    pipelinesascode.tekton.dev/on-target-branch: '[main]'
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      (event == "pull_request" && target_branch == "main") ||
+      event == "push" && (target_branch == "main" ||
+      (target_branch.matches("^ci/sdk-test/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after)))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: 'true'
     pipelinesascode.tekton.dev/max-keep-runs: '5'
@@ -83,6 +90,11 @@ spec:
             values:
               - push
               - incoming
+          # Nor from a ci/ rerun branch, which may point at any commit.
+          - input: "{{ target_branch }}"
+            operator: in
+            values:
+              - main
         taskRef:
           resolver: cluster
           params:
