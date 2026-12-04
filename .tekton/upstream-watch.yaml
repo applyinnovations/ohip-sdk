@@ -1,11 +1,14 @@
 # Daily, from the xlab-deployments nightly-cron-trigger via the PaC incoming
 # webhook: compare upstream.json with Oracle's latest hospitality-api-docs
 # release. A candidate that passes full validation is proposed as a pull request
-# on automation/oracle-<release>; one that fails opens an issue. The check runs
-# sandboxed with no publishing credentials (Nix cache exports go through Garage
-# ci-handoff); only the publish task holds the App token, and it sparse-clones
-# scripts/ci from the checked main commit into its own pod-local emptyDir via
-# the central git-clone StepAction, never the candidate's workspace.
+# on automation/oracle-<release>; one that fails opens an issue. Zero PVCs: the
+# check runs sandboxed with no publishing credentials (Nix cache exports go
+# through Garage ci-handoff, and pure-data candidate outputs travel as a staged
+# OCI artifact via registry-staging); only the publish task holds the App token,
+# sparse-clones scripts/ci from the checked main commit into its own pod-local
+# emptyDir via the central git-clone StepAction, pulls the staged artifact by
+# digest (staging-registry isolated to fetch-artifacts), and verifies digests
+# and extracts allowlisted files with zero credentials (unpack-artifacts).
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -43,13 +46,14 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: artifacts
+      - name: staging-registry
       - name: cache-handoff
       - name: git-auth
     tasks:
-      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
-      # PVC; basic-auth is mounted only in the central clone step and
-      # cache-handoff is mounted only in the post-build upload-cache step).
+      # Sandboxed Nix in clone mode (zero PVCs: checkout on pod-local emptyDir,
+      # candidate outputs staged by digest via registry-staging, Nix cache
+      # exports uploaded via Garage ci-handoff; credentials are mounted only in
+      # their respective central clone, stage-image, and upload-cache steps).
       - name: candidate
         timeout: 45m
         taskRef:
@@ -61,6 +65,7 @@ spec:
         params:
           - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
           - {name: REVISION, value: '$(params.revision)'}
+          - {name: STAGE_NAME, value: upstream-watch}
           - {name: CACHE_HANDOFF, value: 'true'}
           - name: SCRIPT
             value: |
@@ -68,16 +73,17 @@ spec:
               nix develop --command scripts/ci/upstream-candidate.sh "$CI_ARTIFACTS_PATH"
         workspaces:
           - {name: basic-auth, workspace: git-auth}
+          - {name: staging-registry, workspace: staging-registry}
           - {name: cache-handoff, workspace: cache-handoff}
-          - {name: artifacts, workspace: artifacts}
       - name: publish
         timeout: 10m
         runAfter: [candidate]
         params:
           - {name: run, value: '$(context.pipelineRun.name)'}
           - {name: revision, value: '$(params.revision)'}
+          - {name: staged_image, value: '$(tasks.candidate.results.STAGED_IMAGE)'}
         workspaces:
-          - {name: artifacts, workspace: artifacts}
+          - {name: staging-registry, workspace: staging-registry}
           - {name: basic-auth, workspace: git-auth}
         taskSpec:
           params:
@@ -85,8 +91,10 @@ spec:
               type: string
             - name: revision
               type: string
+            - name: staged_image
+              type: string
           workspaces:
-            - name: artifacts
+            - name: staging-registry
               readOnly: true
             - name: basic-auth
               readOnly: true
@@ -94,6 +102,15 @@ spec:
             - name: ci-scripts
               emptyDir:
                 sizeLimit: 64Mi
+            - name: oci-in
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: artifacts
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 512Mi
           steps:
             - name: clone-ci-scripts
               ref:
@@ -112,6 +129,71 @@ spec:
                 - {name: sparseCheckoutPatterns, value: /scripts/ci/}
                 - {name: basicAuthBound, value: '$(workspaces.basic-auth.bound)'}
                 - {name: basicAuthPath, value: '$(workspaces.basic-auth.path)'}
+            - name: fetch-artifacts
+              image: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsUser: 0
+                runAsGroup: 0
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: '1', memory: 1Gi}
+              workspaces:
+                - name: staging-registry
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: tmp
+                  mountPath: /tmp
+              env:
+                - {name: CI_SCRATCH, value: /tmp}
+                - {name: FETCH_WIPE_SCRATCH, value: 'true'}
+                - {name: FETCH_GROUP, value: '1000'}
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
+                - {name: STAGED_IMAGE, value: $(params.staged_image)}
+                - {name: STAGE_AUTH, value: $(workspaces.staging-registry.path)}
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                "$CI_SCRIPTS/fetch-staged-oci.sh" upstream-watch "$STAGED_IMAGE" "$STAGE_AUTH" /oci-in/image
+            - name: unpack-artifacts
+              image: docker.io/library/python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: '1', memory: 512Mi}
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+              env:
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
+              script: |
+                #!/bin/sh
+                set -eu
+                trap 'rm -rf /oci-in/image 2>/dev/null || true' EXIT
+                python3 -I "$CI_SCRIPTS/unpack-staged-artifacts.py" upstream-watch /oci-in/image /workspace/artifacts
             - name: push-branch
               image: docker.io/nixos/nix:2.34.0@sha256:b9c9611c8530fa8049a1215b20638536e1e71dcaf85212e47845112caf3adeea
               securityContext:
@@ -124,14 +206,16 @@ spec:
                 requests: {cpu: 200m, memory: 256Mi}
                 limits: {cpu: '1', memory: 1Gi}
               workspaces:
-                - name: artifacts
                 - name: basic-auth
               volumeMounts:
                 - name: ci-scripts
                   mountPath: /workspace/ci-scripts
                   readOnly: true
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+                  readOnly: true
               env:
-                - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
+                - {name: ARTIFACTS, value: /workspace/artifacts}
                 - {name: GIT_CREDENTIALS, value: $(workspaces.basic-auth.path)/.git-credentials}
                 - {name: REVISION, value: $(params.revision)}
                 - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
@@ -155,14 +239,16 @@ spec:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: 500m, memory: 512Mi}
               workspaces:
-                - name: artifacts
                 - name: basic-auth
               volumeMounts:
                 - name: ci-scripts
                   mountPath: /workspace/ci-scripts
                   readOnly: true
+                - name: artifacts
+                  mountPath: /workspace/artifacts
+                  readOnly: true
               env:
-                - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
+                - {name: ARTIFACTS, value: /workspace/artifacts}
                 - {name: TOKEN_FILE, value: $(workspaces.basic-auth.path)/git-provider-token}
                 - {name: RUN_URL, value: 'https://tekton.xlab.now/#/namespaces/tekton-buildkit/pipelineruns/$(params.run)'}
                 - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
@@ -171,7 +257,7 @@ spec:
                 set -eu
                 node "$CI_SCRIPTS/report-upstream-candidate.mjs" "$ARTIFACTS"
     # Publish the Nix task's cache export to the shared Nix cache via Garage
-    # ci-handoff (unpinned from the artifacts PVC node).
+    # ci-handoff (zero PVCs).
     finally:
       - name: publish-cache
         taskRef:
@@ -183,18 +269,9 @@ spec:
         workspaces:
           - {name: cache-handoff, workspace: cache-handoff}
   workspaces:
-    # Pure-data candidate artifacts only (status, metadata, update.bundle)
-    # handed from sandboxed nix-v1 candidate to publish. Checkouts and
-    # scripts/ci stay on pod-local emptyDirs, and Nix cache exports go through
-    # Garage ci-handoff.
-    - name: artifacts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 4Gi
+    - name: staging-registry
+      secret:
+        secretName: registry-staging
     - name: cache-handoff
       secret:
         secretName: ci-handoff

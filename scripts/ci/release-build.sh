@@ -3,10 +3,12 @@
 # Builds a release without credentials, inside `nix develop`: regenerates and
 # validates everything, packs the npm tarball, and commits the generated Go
 # modules on generated/<tag> with one annotated go/<module>/<tag> tag each.
-# Writes to <artifacts-dir>, for the publish tasks:
+# Writes to <artifacts-dir>, for the publish task:
 #   *.tgz               the npm package
 #   go-tags             the Go module tag names, one per line
 #   go-modules.bundle   generated/<tag> and those tags, based on <tag>
+# When CI_STAGE_NAME is set (nix-v1 staging mode), packs them into a pure-data
+# archive at <artifacts-dir>/.nix-result for network handoff via registry-staging.
 set -euo pipefail
 tag=$1
 out=$2
@@ -35,4 +37,7 @@ done < <(node scripts/list-go-modules.mjs)
 
 mapfile -t refs < <(sed 's|^|refs/tags/|' "$out/go-tags")
 git bundle create "$out/go-modules.bundle" "^$tag" "refs/heads/$branch" "${refs[@]}"
+if [ -n "${CI_STAGE_NAME:-}" ]; then
+  scripts/ci/pack-staged-artifacts.sh release "$out"
+fi
 echo "Built $tag: $(wc -l < "$out/go-tags") Go module tags and $(basename "$out"/*.tgz)"
