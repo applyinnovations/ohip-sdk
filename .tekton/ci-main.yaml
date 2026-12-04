@@ -1,7 +1,7 @@
 # Regenerate, test and pack both SDKs on each push to main, publishing what it
-# built to the shared Nix cache so the next PR check substitutes toolchains
-# over the LAN. Pull requests run ci.yaml with zero PVCs so every PR run unpins
-# across workers (APP-1241, APP-1949, APP-2945).
+# built to the shared Nix cache via Garage ci-handoff so the next PR check
+# substitutes toolchains over the LAN. Zero PVCs so every run unpins across
+# workers. Pull requests run ci.yaml without ci-handoff or publish-cache.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -28,6 +28,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
     - pipelineTaskName: validate
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
       # Peak 14 days to 22 Nov 2026: RSS 3.8 GiB, working set 4.0 GiB.
@@ -49,11 +50,12 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: nix-cache-export
+      - name: cache-handoff
       - name: git-auth
     tasks:
-      # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
-      # PVC; basic-auth is mounted only in the central clone step).
+      # Sandboxed Nix in clone mode (pod-local executable emptyDir, zero PVCs;
+      # basic-auth is mounted only in the central clone step and cache-handoff
+      # is mounted only in the post-build upload-cache step).
       - name: validate
         # Includes the clone step (5m) and any wait for a worker with room.
         timeout: 50m
@@ -66,13 +68,14 @@ spec:
         params:
           - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
           - {name: REVISION, value: '$(params.revision)'}
+          - {name: CACHE_HANDOFF, value: 'true'}
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/validate.sh
         workspaces:
           - {name: basic-auth, workspace: git-auth}
-          - {name: nix-cache-export, workspace: nix-cache-export}
+          - {name: cache-handoff, workspace: cache-handoff}
     # Push runs publish the Nix task's cache export to the shared Nix cache.
     finally:
       - name: publish-cache
@@ -92,19 +95,13 @@ spec:
             - {name: name, value: nix-cache-publish-v1}
             - {name: namespace, value: tekton-pipelines}
         workspaces:
-          - {name: nix-cache-export, workspace: nix-cache-export}
+          - {name: cache-handoff, workspace: cache-handoff}
   workspaces:
-    # Pure-data handoff: the Nix task's cache export for publish-cache,
-    # written only on push runs. The checkout stays on the validate pod's own
-    # emptyDir and each Nix task keeps its own store.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 10Gi
+    # Garage ci-handoff credentials for handing Nix cache exports from validate
+    # to publish-cache without a PVC.
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'

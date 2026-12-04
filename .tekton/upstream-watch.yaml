@@ -2,9 +2,10 @@
 # webhook: compare upstream.json with Oracle's latest hospitality-api-docs
 # release. A candidate that passes full validation is proposed as a pull request
 # on automation/oracle-<release>; one that fails opens an issue. The check runs
-# sandboxed with no credentials; only the publish task holds the App token, and
-# it runs only scripts/ci from its own checkout of main (ci-scripts), never the
-# candidate's workspace.
+# sandboxed with no publishing credentials (Nix cache exports go through Garage
+# ci-handoff); only the publish task holds the App token, and it sparse-clones
+# scripts/ci from the checked main commit into its own pod-local emptyDir via
+# the central git-clone StepAction, never the candidate's workspace.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -30,6 +31,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
     - pipelineTaskName: candidate
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
     - pipelineTaskName: publish-cache
@@ -41,30 +43,13 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: work
+      - name: artifacts
+      - name: cache-handoff
       - name: git-auth
     tasks:
-      # The publish task's scripts, out of the candidate's reach.
-      - name: clone-ci-scripts
-        timeout: 5m
-        taskRef:
-          resolver: cluster
-          params:
-            - {name: kind, value: task}
-            - {name: name, value: git-clone-v1}
-            - {name: namespace, value: tekton-pipelines}
-        params:
-          - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
-          - {name: revision, value: '$(params.revision)'}
-          - {name: expectedCommitSha, value: '$(params.revision)'}
-          - {name: sparseCheckoutPatterns, value: /scripts/ci/}
-          - {name: outputOwnerUid, value: '1000'}
-          - {name: outputOwnerGid, value: '1000'}
-        workspaces:
-          - {name: output, workspace: work, subPath: ci-scripts}
-          - {name: basic-auth, workspace: git-auth}
       # Sandboxed Nix in clone mode (pod-local executable emptyDir, no source
-      # PVC; basic-auth is mounted only in the central clone step).
+      # PVC; basic-auth is mounted only in the central clone step and
+      # cache-handoff is mounted only in the post-build upload-cache step).
       - name: candidate
         timeout: 45m
         taskRef:
@@ -76,24 +61,24 @@ spec:
         params:
           - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
           - {name: REVISION, value: '$(params.revision)'}
+          - {name: CACHE_HANDOFF, value: 'true'}
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
               nix develop --command scripts/ci/upstream-candidate.sh "$CI_ARTIFACTS_PATH"
         workspaces:
           - {name: basic-auth, workspace: git-auth}
-          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
-          - {name: artifacts, workspace: work, subPath: artifacts}
+          - {name: cache-handoff, workspace: cache-handoff}
+          - {name: artifacts, workspace: artifacts}
       - name: publish
         timeout: 10m
-        runAfter: [candidate, clone-ci-scripts]
+        runAfter: [candidate]
         params:
           - {name: run, value: '$(context.pipelineRun.name)'}
           - {name: revision, value: '$(params.revision)'}
         workspaces:
-          - {name: artifacts, workspace: work, subPath: artifacts}
-          - {name: git-auth, workspace: git-auth}
-          - {name: ci-scripts, workspace: work, subPath: ci-scripts}
+          - {name: artifacts, workspace: artifacts}
+          - {name: basic-auth, workspace: git-auth}
         taskSpec:
           params:
             - name: run
@@ -103,11 +88,30 @@ spec:
           workspaces:
             - name: artifacts
               readOnly: true
-            - name: git-auth
+            - name: basic-auth
               readOnly: true
+          volumes:
             - name: ci-scripts
-              readOnly: true
+              emptyDir:
+                sizeLimit: 64Mi
           steps:
+            - name: clone-ci-scripts
+              ref:
+                name: git-clone
+              timeout: 5m
+              computeResources:
+                requests: {cpu: 500m, memory: 512Mi}
+                limits: {memory: 2Gi}
+              workspaces:
+                - name: basic-auth
+              params:
+                - {name: outputVolume, value: ci-scripts}
+                - {name: url, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+                - {name: revision, value: '$(params.revision)'}
+                - {name: expectedCommitSha, value: '$(params.revision)'}
+                - {name: sparseCheckoutPatterns, value: /scripts/ci/}
+                - {name: basicAuthBound, value: '$(workspaces.basic-auth.bound)'}
+                - {name: basicAuthPath, value: '$(workspaces.basic-auth.path)'}
             - name: push-branch
               image: docker.io/nixos/nix:2.34.0@sha256:b9c9611c8530fa8049a1215b20638536e1e71dcaf85212e47845112caf3adeea
               securityContext:
@@ -119,11 +123,18 @@ spec:
               computeResources:
                 requests: {cpu: 200m, memory: 256Mi}
                 limits: {cpu: '1', memory: 1Gi}
+              workspaces:
+                - name: artifacts
+                - name: basic-auth
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
               env:
                 - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
-                - {name: GIT_CREDENTIALS, value: $(workspaces.git-auth.path)/.git-credentials}
+                - {name: GIT_CREDENTIALS, value: $(workspaces.basic-auth.path)/.git-credentials}
                 - {name: REVISION, value: $(params.revision)}
-                - {name: CI_SCRIPTS, value: $(workspaces.ci-scripts.path)/scripts/ci}
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
                 - {name: HOME, value: /tmp}
               script: |
                 #!/usr/bin/env bash
@@ -143,16 +154,24 @@ spec:
               computeResources:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: 500m, memory: 512Mi}
+              workspaces:
+                - name: artifacts
+                - name: basic-auth
+              volumeMounts:
+                - name: ci-scripts
+                  mountPath: /workspace/ci-scripts
+                  readOnly: true
               env:
                 - {name: ARTIFACTS, value: $(workspaces.artifacts.path)}
-                - {name: TOKEN_FILE, value: $(workspaces.git-auth.path)/git-provider-token}
+                - {name: TOKEN_FILE, value: $(workspaces.basic-auth.path)/git-provider-token}
                 - {name: RUN_URL, value: 'https://tekton.xlab.now/#/namespaces/tekton-buildkit/pipelineruns/$(params.run)'}
-                - {name: CI_SCRIPTS, value: $(workspaces.ci-scripts.path)/scripts/ci}
+                - {name: CI_SCRIPTS, value: /workspace/ci-scripts/scripts/ci}
               script: |
                 #!/bin/sh
                 set -eu
                 node "$CI_SCRIPTS/report-upstream-candidate.mjs" "$ARTIFACTS"
-    # Publish the Nix task's cache export to the shared Nix cache.
+    # Publish the Nix task's cache export to the shared Nix cache via Garage
+    # ci-handoff (unpinned from the artifacts PVC node).
     finally:
       - name: publish-cache
         taskRef:
@@ -162,25 +181,23 @@ spec:
             - {name: name, value: nix-cache-publish-v1}
             - {name: namespace, value: tekton-pipelines}
         workspaces:
-          - {name: nix-cache-export, workspace: work, subPath: nix-cache-export}
+          - {name: cache-handoff, workspace: cache-handoff}
   workspaces:
-    # The run's one claim for pure-data handoffs; the candidate checkout stays
-    # on its own pod-local emptyDir. Each Task mounts only its subPaths of it:
-    # - nix-cache-export: the Nix task's cache export (store paths the Nix
-    #   cache lacks) for publish-cache. Each Nix task keeps its own store.
-    # - artifacts: data only, candidate to publish.
-    # - ci-scripts: scripts/ci at the checked main commit, written only by
-    #   clone-ci-scripts and mounted read-only by the publish task (invoked via
-    #   bash/node, never executed directly from noexec local-nvme). The
-    #   candidate never mounts it.
-    - name: work
+    # Pure-data candidate artifacts only (status, metadata, update.bundle)
+    # handed from sandboxed nix-v1 candidate to publish. Checkouts and
+    # scripts/ci stay on pod-local emptyDirs, and Nix cache exports go through
+    # Garage ci-handoff.
+    - name: artifacts
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
           storageClassName: local-nvme
           resources:
             requests:
-              storage: 14Gi
+              storage: 4Gi
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
