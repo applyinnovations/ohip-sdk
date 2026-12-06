@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.3](https://github.com/applyinnovations/ohip-sdk/compare/v3.0.2...v3.0.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **THE-311:** read Oracle's latest release without the GitHub API quota ([#80](https://github.com/applyinnovations/ohip-sdk/issues/80)) ([b399abc](https://github.com/applyinnovations/ohip-sdk/commit/b399abc0e258c6edd392199ac44660303c93ed64))
+
 ## [3.0.2](https://github.com/applyinnovations/ohip-sdk/compare/v3.0.1...v3.0.2) (2026-11-11)
 
 
