@@ -170,18 +170,64 @@ test('report rejects an unknown status', async (t) => {
   );
 });
 
-test("latestRelease returns the tag of Oracle's latest release", async () => {
-  const fetch = async (url) => {
-    assert.match(url, /oracle\/hospitality-api-docs\/releases\/latest$/);
-    return Response.json({ tag_name: 'v26.3' });
+// A fake for oracle-latest-release.mjs: github.com's releases/latest answers
+// with `web` (a Response or a function), the REST API with `api`.
+function oracleFetch({ web, api }) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url, init });
+    const route = url.startsWith('https://github.com/') ? web : api;
+    if (route instanceof Error) throw route;
+    return typeof route === 'function' ? route(url, init) : route.clone();
   };
-  assert.equal(await latestRelease(fetch), 'v26.3');
+  return { fetch, calls };
+}
+
+const redirect = (location, status = 302) =>
+  new Response(null, { status, headers: { location } });
+const TAG_URL = 'https://github.com/oracle/hospitality-api-docs/releases/tag/';
+
+test("latestRelease reads the tag from github.com's releases/latest redirect", async () => {
+  const { fetch, calls } = oracleFetch({
+    web: redirect(`${TAG_URL}v26.4`),
+    api: new Response('', { status: 403 }),
+  });
+  assert.equal(await latestRelease(fetch), 'v26.4');
+  assert.deepEqual(calls, [
+    {
+      url: 'https://github.com/oracle/hospitality-api-docs/releases/latest',
+      init: { method: 'HEAD', redirect: 'manual' },
+    },
+  ]);
+});
+
+test('latestRelease falls back to the GitHub API when the redirect fails', async () => {
+  const api = Response.json({ tag_name: 'v26.3' });
+  for (const web of [
+    new Response('', { status: 429 }),
+    new Response('', { status: 200 }),
+    redirect('https://github.com/oracle/hospitality-api-docs/releases'),
+    new TypeError('fetch failed'),
+  ]) {
+    const { fetch, calls } = oracleFetch({ web, api });
+    assert.equal(await latestRelease(fetch), 'v26.3');
+    assert.equal(
+      calls[1].url,
+      'https://api.github.com/repos/oracle/hospitality-api-docs/releases/latest',
+    );
+  }
+});
+
+test('latestRelease reports both failures when neither source answers', async () => {
+  const web = new Response('', { status: 429 });
   await assert.rejects(
-    latestRelease(async () => new Response('', { status: 403 })),
-    /GitHub API 403/,
+    latestRelease(
+      oracleFetch({ web, api: new Response('', { status: 403 }) }).fetch,
+    ),
+    /releases\/latest: 429; GitHub API 403/,
   );
   await assert.rejects(
-    latestRelease(async () => Response.json({})),
+    latestRelease(oracleFetch({ web, api: Response.json({}) }).fetch),
     /no tag_name/,
   );
 });
