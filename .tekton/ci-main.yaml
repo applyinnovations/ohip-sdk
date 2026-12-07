@@ -2,13 +2,24 @@
 # built to the shared Nix cache via Garage ci-handoff so the next PR check
 # substitutes toolchains over the LAN. Zero PVCs so every run unpins across
 # workers. Pull requests run ci.yaml without ci-handoff or publish-cache.
+#
+# Rerun on any commit (deployments clusters/xlab/manifests/tekton/README.md
+# "Re-run a check on the default branch"): push branch
+# ci/sdk-test-main/<ISSUE>/<sha>, where <sha> is the full SHA the branch
+# points at. The check holds no credentials after the clone, so it needs no
+# guard. A ci/ branch can point at unmerged code, so there validate-rerun runs
+# instead of validate, without the cache handoff, and publish-cache is skipped
+# (xlab-deployments policy tekton-nix-cache-publish-trusted-events denies
+# ci-handoff and nix-cache-publisher pods on ci/ branches).
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
   generateName: sdk-test-main-
   annotations:
-    pipelinesascode.tekton.dev/on-event: '[push]'
-    pipelinesascode.tekton.dev/on-target-branch: '[main]'
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "push" && (target_branch == "main" ||
+      (target_branch.matches("^ci/sdk-test-main/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after)))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: 'true'
     pipelinesascode.tekton.dev/max-keep-runs: '5'
@@ -41,6 +52,19 @@ spec:
             limits:
               cpu: '12'
               memory: 24Gi
+    # The same pod as validate, run as the default account (no ci-handoff).
+    - pipelineTaskName: validate-rerun
+      podTemplate:
+        hostUsers: false
+      stepSpecs:
+        - name: run
+          computeResources:
+            requests:
+              cpu: '1'
+              memory: 5Gi
+            limits:
+              cpu: '12'
+              memory: 24Gi
     - pipelineTaskName: publish-cache
       serviceAccountName: nix-cache-publisher
   timeouts:
@@ -57,6 +81,10 @@ spec:
       # basic-auth is mounted only in the central clone step and cache-handoff
       # is mounted only in the post-build upload-cache step).
       - name: validate
+        when:
+          - input: "{{ target_branch }}"
+            operator: in
+            values: [main]
         # Includes the clone step (5m) and any wait for a worker with room.
         timeout: 50m
         taskRef:
@@ -76,6 +104,28 @@ spec:
         workspaces:
           - {name: basic-auth, workspace: git-auth}
           - {name: cache-handoff, workspace: cache-handoff}
+      # validate on a ci/ rerun branch: no CACHE_HANDOFF, no cache-handoff.
+      - name: validate-rerun
+        when:
+          - input: "{{ target_branch }}"
+            operator: notin
+            values: [main]
+        timeout: 50m
+        taskRef:
+          resolver: cluster
+          params:
+            - {name: kind, value: task}
+            - {name: name, value: nix-v1}
+            - {name: namespace, value: tekton-buildkit}
+        params:
+          - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+          - {name: REVISION, value: '$(params.revision)'}
+          - name: SCRIPT
+            value: |
+              git config --global --add safe.directory '*'
+              nix develop --command scripts/ci/validate.sh
+        workspaces:
+          - {name: basic-auth, workspace: git-auth}
     # Push runs publish the Nix task's cache export to the shared Nix cache.
     finally:
       - name: publish-cache
@@ -88,6 +138,10 @@ spec:
             values:
               - push
               - incoming
+          # Nor from a ci/ rerun branch, which may point at any commit.
+          - input: "{{ target_branch }}"
+            operator: in
+            values: [main]
         taskRef:
           resolver: cluster
           params:
