@@ -39,7 +39,6 @@ spec:
               cpu: '1'
               memory: 5Gi
             limits:
-              cpu: '12'
               memory: 24Gi
   timeouts:
     pipeline: 65m
@@ -64,10 +63,12 @@ spec:
         params:
           - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
           - {name: REVISION, value: '$(params.revision)'}
+          - {name: DEPTH, value: '0'}
+          - {name: ADDITIONAL_REFSPECS, value: '+refs/heads/main:refs/remotes/origin/ci-base'}
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
-              nix develop --command scripts/ci/validate.sh
+              nix develop --command env CI_PR_SCOPE=changed CI_BASE_REF=origin/ci-base scripts/ci/validate.sh
         workspaces:
           - {name: basic-auth, workspace: git-auth}
   workspaces:

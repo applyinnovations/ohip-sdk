@@ -39,7 +39,6 @@ spec:
               cpu: '1'
               memory: 5Gi
             limits:
-              cpu: '12'
               memory: 24Gi
     - pipelineTaskName: publish-cache
       serviceAccountName: nix-cache-publisher
@@ -72,7 +71,7 @@ spec:
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
-              nix develop --command scripts/ci/validate.sh
+              nix develop --command env CI_PR_SCOPE=full scripts/ci/validate.sh
         workspaces:
           - {name: basic-auth, workspace: git-auth}
           - {name: cache-handoff, workspace: cache-handoff}
