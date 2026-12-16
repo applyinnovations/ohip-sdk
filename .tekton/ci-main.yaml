@@ -1,7 +1,9 @@
 # Regenerate, test and pack both SDKs on each push to main, publishing what it
 # built to the shared Nix cache via Garage ci-handoff so the next PR check
-# substitutes toolchains over the LAN. Zero PVCs so every run unpins across
-# workers. Pull requests run ci.yaml without ci-handoff or publish-cache.
+# substitutes toolchains over the LAN, and warming Garage ci-cache (npm + Go
+# caches) in a separate ci-cache-isolated task so PRs hit warm caches on their
+# first run. Zero PVCs so every run unpins across workers. Pull requests run
+# ci.yaml without ci-handoff or publish-cache.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -40,6 +42,18 @@ spec:
               memory: 5Gi
             limits:
               memory: 24Gi
+    - pipelineTaskName: warm-ci-cache
+      serviceAccountName: ci-cache
+      podTemplate:
+        hostUsers: false
+      stepSpecs:
+        - name: run
+          computeResources:
+            requests:
+              cpu: '1'
+              memory: 5Gi
+            limits:
+              memory: 24Gi
     - pipelineTaskName: publish-cache
       serviceAccountName: nix-cache-publisher
   timeouts:
@@ -50,6 +64,7 @@ spec:
         type: string
     workspaces:
       - name: cache-handoff
+      - name: ci-cache
       - name: git-auth
     tasks:
       # Sandboxed Nix in clone mode (pod-local executable emptyDir, zero PVCs;
@@ -75,6 +90,38 @@ spec:
         workspaces:
           - {name: basic-auth, workspace: git-auth}
           - {name: cache-handoff, workspace: cache-handoff}
+      # Separate pod for Garage ci-cache warming: tekton-ci-secrets-per-repository
+      # isolates ci-cache (serviceAccountName: ci-cache) from ci-handoff.
+      - name: warm-ci-cache
+        runAfter:
+          - validate
+        when:
+          - input: "{{ event_type }}"
+            operator: in
+            values:
+              - push
+              - incoming
+        timeout: 30m
+        taskRef:
+          resolver: cluster
+          params:
+            - {name: kind, value: task}
+            - {name: name, value: nix-v1}
+            - {name: namespace, value: tekton-buildkit}
+        params:
+          - {name: URL, value: 'https://github.com/applyinnovations/ohip-sdk.git'}
+          - {name: REVISION, value: '$(params.revision)'}
+          - {name: CACHE_RESTORE_KEY, value: 'npm-go-v1'}
+          - {name: CACHE_RESTORE_PATH, value: '.ci-cache'}
+          - {name: CACHE_SAVE_KEY, value: 'npm-go-v1'}
+          - {name: CACHE_SAVE_PATH, value: '.ci-cache'}
+          - name: SCRIPT
+            value: |
+              git config --global --add safe.directory '*'
+              nix develop --command env CI_CACHE_DIR=.ci-cache scripts/ci/warm-ci-cache.sh
+        workspaces:
+          - {name: basic-auth, workspace: git-auth}
+          - {name: ci-cache, workspace: ci-cache}
     # Push runs publish the Nix task's cache export to the shared Nix cache.
     finally:
       - name: publish-cache
@@ -101,6 +148,10 @@ spec:
     - name: cache-handoff
       secret:
         secretName: ci-handoff
+    # Garage ci-cache credentials for warming npm and Go caches under branch/main.
+    - name: ci-cache
+      secret:
+        secretName: ci-cache
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'

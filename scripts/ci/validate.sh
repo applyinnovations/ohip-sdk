@@ -30,13 +30,19 @@ case "$scope" in
     ;;
 esac
 
+if [ -n "${CI_CACHE_DIR:-}" ]; then
+  # shellcheck source=/dev/null
+  source scripts/ci/ci-cache.sh
+  ci_cache_init "$CI_CACHE_DIR"
+fi
+
 shellcheck scripts/ci/*.sh scripts/ci/release-please/*.sh &
 pid_shellcheck=$!
 scripts/ci/fetch-oracle-specs.sh &
 pid_fetch=$!
 pid_npm=""
 if [ "$scope" != "go" ] || [ -z "${OHIP_OPENAPI_GENERATOR_JAR:-}" ] || [ ! -f "${OHIP_OPENAPI_GENERATOR_JAR:-}" ]; then
-  npm ci --no-audit --no-fund &
+  npm ci --prefer-offline --no-audit --no-fund &
   pid_npm=$!
 fi
 

@@ -1,8 +1,8 @@
 # Check "tekton-xlab / sdk-test-": regenerate, test and pack both SDKs on
 # pull requests to main. Pushes to main run ci-main.yaml, which also publishes
-# to the shared Nix cache. Sandboxed Nix in clone mode with zero PVCs so every
-# PR run unpins across workers (APP-1241, APP-1949, APP-2945), no credentials
-# after the central clone step.
+# to the shared Nix cache and warms Garage ci-cache. Sandboxed Nix in clone mode
+# with zero PVCs so every PR run unpins across workers (APP-1241, APP-1949,
+# APP-2945), no credentials after the central clone and restore-cache steps.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -29,6 +29,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
     - pipelineTaskName: validate
+      serviceAccountName: ci-cache
       podTemplate:
         hostUsers: false
       # Peak 14 days to 22 Nov 2026: RSS 3.8 GiB, working set 4.0 GiB.
@@ -47,10 +48,12 @@ spec:
       - name: revision
         type: string
     workspaces:
+      - name: ci-cache
       - name: git-auth
     tasks:
       # Sandboxed Nix in clone mode (pod-local executable emptyDir, zero PVCs;
-      # basic-auth is mounted only in the central clone step).
+      # basic-auth is mounted only in the central clone step and ci-cache is
+      # mounted only in restore-cache, never in run).
       - name: validate
         # Includes the clone step (5m) and any wait for a worker with room.
         timeout: 50m
@@ -65,13 +68,19 @@ spec:
           - {name: REVISION, value: '$(params.revision)'}
           - {name: DEPTH, value: '0'}
           - {name: ADDITIONAL_REFSPECS, value: '+refs/heads/main:refs/remotes/origin/ci-base'}
+          - {name: CACHE_RESTORE_KEY, value: 'npm-go-v1'}
+          - {name: CACHE_RESTORE_PATH, value: '.ci-cache'}
           - name: SCRIPT
             value: |
               git config --global --add safe.directory '*'
-              nix develop --command env CI_PR_SCOPE=changed CI_BASE_REF=origin/ci-base scripts/ci/validate.sh
+              nix develop --command env CI_PR_SCOPE=changed CI_BASE_REF=origin/ci-base CI_CACHE_DIR=.ci-cache scripts/ci/validate.sh
         workspaces:
           - {name: basic-auth, workspace: git-auth}
+          - {name: ci-cache, workspace: ci-cache}
   workspaces:
+    - name: ci-cache
+      secret:
+        secretName: ci-cache
     - name: git-auth
       secret:
         secretName: '{{ git_auth_secret }}'
