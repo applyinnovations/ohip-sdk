@@ -10,3 +10,11 @@ updates:
       build-tooling:
         patterns:
           - '*'
+    ignore:
+      # TypeScript 6+/7 moves to the native compiler; our tsconfig targets
+      # ES6/commonjs/composite. Upgrade deliberately, not via the group bump.
+      - dependency-name: typescript
+        versions: ['>=6']
+      # Keep @types/node on the engines line (node >=22.14 <23).
+      - dependency-name: '@types/node'
+        versions: ['>22']
